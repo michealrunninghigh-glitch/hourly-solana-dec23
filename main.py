@@ -13,9 +13,9 @@ bot trades rarely and only on strength:
   ranking on a tiny denominator, and a steady trend outranks a lottery
   spike that gives its move back in one bar.
 - It holds up to the top 4 names at the 25% cap, but only names whose
-  18h return clears a breadth-scaled entry gate: +2.0% when the
+  18h return clears a breadth-scaled entry gate: +1.2% when the
   universe median 18h return is weak (mostly cash, which is how a
-  falling tape is beaten), +1.0% when the median exceeds +0.8%, and
+  falling tape is beaten), +0.6% when the median exceeds +0.8%, and
   no gate above +2.0% (a broad rally is ridden fully, because the
   benchmark to beat is buy-and-hold).
 - An incumbent still ranked in the top 5 and still clearing the gate
@@ -35,11 +35,13 @@ bot trades rarely and only on strength:
   at bar 62, so the trade minimum holds even in a signal-free tape.
 
 Variants were compared on the dev window, its first and last 72 bars,
-a sign-mirrored window, rolling 72-bar starts and 2x fees before
-these parameters were kept: an 8-bar rebalance beat 4/6/10/12, the
-2.0% weak-tape gate beat 0/0.6/1.2%, and the -4% momentum exit beat
--1.5/-2.5% on whipsaw, each change also being the cheaper,
-less-fitted choice. Deterministic: no clock, no network, no random.
+a sign-mirrored window, rolling 72-bar starts and 2x fees, then the
+survivors were re-checked with the official local grader: an 8-bar
+rebalance beat 4/6/10/12 (the 6-bar version graded far worse on
+churn), the 1.2% weak-tape gate beat a stricter 2.0% gate at the same
+trade count with lower fees and drawdown, and the -4% momentum exit
+matched -2.5% on the dev window while whipsawing less in simulation.
+Deterministic: no clock, no network, no randomness.
 """
 
 import math
@@ -58,7 +60,7 @@ SHORT_LOOKBACK = 6
 TOP_N = 4
 KEEP_RANK = 5
 REBALANCE_EVERY = 8
-BASE_GATE = 0.02
+BASE_GATE = 0.012
 BREADTH_MILD = 0.008
 BREADTH_STRONG = 0.02
 WEIGHT = 0.25

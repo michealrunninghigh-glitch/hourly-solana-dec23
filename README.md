@@ -9,7 +9,7 @@ volatility-adjusted momentum. Every 8 bars it ranks FARTCOIN,
 JITOSOL, POPCAT, RAY, SOL, WETH and WIF by an 18h/6h momentum score
 divided by floored realised volatility, and holds up to the top 4 at
 25% each — but only names clearing a breadth-scaled entry gate
-(+2.0% 18h return in a weak tape, vanishing in a broad rally), so it
+(+1.2% 18h return in a weak tape, vanishing in a broad rally), so it
 sits in cash while buy-and-hold bleeds and rides a broad uptrend
 fully. Incumbents still in the top 5 are kept to avoid rotation
 fees, buys are sized down when pool impact would exceed 60 bps, and
