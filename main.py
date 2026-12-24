@@ -1,47 +1,37 @@
-"""Hourly Solana trading bot (Dec 23): patient, breadth-gated momentum.
+"""Hourly Solana bot (Dec 23): patient, breadth-gated momentum.
 
-The final window is 72 unseen hourly bars over 7 Solana tokens, long
-only, 25% max weight per symbol, 10 bps fee + 5 bps slippage per side,
-guardrails of >=8 trades and <=25% drawdown, and a prize only for
-beating equal-weight buy-and-hold. With 72 bars the binding costs are
-churn and entering a falling tape, not signal sophistication, so the
-bot trades rarely and only on strength:
+72 unseen hourly bars, 7 Solana tokens, long only, 25% max weight,
+10 bps fee + 5 bps slippage per side, guardrails >=8 trades and
+<=25% drawdown, prize only for beating equal-weight buy-and-hold.
+With 72 bars the binding costs are churn and entering a falling
+tape, so the bot trades rarely and only on strength:
 
-- Every 8 bars it ranks the universe by a volatility-adjusted
-  dual-horizon (18h/6h) momentum score. The realised-volatility
-  denominator is floored at 0.8%/h so a dead-flat coin cannot win the
-  ranking on a tiny denominator, and a steady trend outranks a lottery
-  spike that gives its move back in one bar.
-- It holds up to the top 4 names at the 25% cap, but only names whose
-  18h return clears a breadth-scaled entry gate: +1.2% when the
-  universe median 18h return is weak (mostly cash, which is how a
-  falling tape is beaten), +0.6% when the median exceeds +0.8%, and
-  no gate above +2.0% (a broad rally is ridden fully, because the
-  benchmark to beat is buy-and-hold).
-- An incumbent still ranked in the top 5 and still clearing the gate
-  is kept: rotating on a hair's difference pays ~30 bps round trip.
-- Between rebalances, hourly exits run: -5% from entry close, -7%
-  from the post-entry peak close, or a 6h return below -4%
-  (momentum genuinely broken, not one noisy bar).
-- Buys are impact-aware: if the SDK's pool-impact estimate for the
-  intended spend exceeds 60 bps the spend is halved once, and
-  skipped if still extreme, instead of paying unbounded impact.
-- Rotation sells first and buys on the next bar, because a sell's
-  proceeds never fund a buy in the same reply; pending buys are
-  re-checked against the momentum-break exit before they are sent.
-- Guardrail insurance: if fewer than 8 orders have been sent by bar
-  48, a small 5%-each basket of the best-ranked unheld names is
-  bought (a second wave 8 bars later only if still short) and sold
-  at bar 62, so the trade minimum holds even in a signal-free tape.
+- Every 8 bars, rank by volatility-adjusted dual-horizon (18h/6h)
+  momentum; the vol denominator is floored at 0.8%/h so a dead-flat
+  coin cannot win on a tiny denominator, and a steady trend
+  outranks a spike that gives its move back in one bar.
+- Hold up to the top 4 at the 25% cap, only names whose 18h return
+  clears a breadth-scaled gate: +1.2% when the universe median 18h
+  return is weak (mostly cash beats a falling tape), +0.6% when the
+  median exceeds +0.8%, no gate above +2.0% (ride a broad rally,
+  since the benchmark is buy-and-hold).
+- Keep an incumbent still ranked top 5 and clearing the gate:
+  rotating on a hair's difference pays ~30 bps round trip.
+- Hourly exits between rebalances: -5% from entry close, -7% from
+  post-entry peak close, or 6h return below -4% (momentum broken).
+- Buys are impact-aware: pool impact above 60 bps halves the spend
+  once, and it is skipped if still extreme.
+- Rotation sells first, buys next bar (sale proceeds never fund a
+  same-reply buy); pending buys are re-checked for a momentum break.
+- Guardrail insurance: fewer than 8 orders by bar 48 buys a 5%-each
+  basket of the best-ranked unheld names (second wave 8 bars later
+  only if still short), sold at bar 62.
 
-Variants were compared on the dev window, its first and last 72 bars,
-a sign-mirrored window, rolling 72-bar starts and 2x fees, then the
-survivors were re-checked with the official local grader: an 8-bar
-rebalance beat 4/6/10/12 (the 6-bar version graded far worse on
-churn), the 1.2% weak-tape gate beat a stricter 2.0% gate at the same
-trade count with lower fees and drawdown, and the -4% momentum exit
-matched -2.5% on the dev window while whipsawing less in simulation.
-Deterministic: no clock, no network, no randomness.
+Dev-window variants (first/last 72 bars, sign-mirrored, rolling
+starts, 2x fees, official grader) favoured the 8-bar rebalance over
+4/6/10/12, the 1.2% weak-tape gate over a stricter 2.0% gate at the
+same trade count, and the -4% momentum exit over -2.5% (equal on
+dev, less whipsaw in simulation). Deterministic: no clock/network.
 """
 
 import math
@@ -49,124 +39,84 @@ import os
 import statistics
 import sys
 
-sys.path.insert(
-    0,
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"),
-)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars
 
-LOOKBACK = 18
-SHORT_LOOKBACK = 6
-TOP_N = 4
-KEEP_RANK = 5
-REBALANCE_EVERY = 8
-BASE_GATE = 0.012
-BREADTH_MILD = 0.008
-BREADTH_STRONG = 0.02
-WEIGHT = 0.25
-STOP_LOSS = 0.05
-TRAILING_STOP = 0.07
-EXIT_MOMENTUM = -0.04
-VOL_FLOOR = 0.008
-MAX_IMPACT_BPS = 60
-MAX_SLIPPAGE_BPS = 300
-INSURANCE_BAR = 48
-INSURANCE_EXIT_BAR = 62
-INSURANCE_WEIGHT = 0.05
+LONG, SHORT, TOP_N, KEEP_RANK, EVERY = 18, 6, 4, 5, 8
+GATE, MILD, STRONG, WEIGHT = 0.012, 0.008, 0.02, 0.25
+STOP, TRAIL, EXIT_MOM, VOL_FLOOR = 0.05, 0.07, -0.04, 0.008
+MAX_IMPACT, MAX_SLIP = 60, 300
+INS_BAR, INS_EXIT, INS_WEIGHT = 48, 62, 0.05
 
-closes = {}
-entry_close = {}
-peak_close = {}
-insurance = set()
-pending_buys = []
-last_rebalance = -10**9
-last_insurance = -10**9
+closes, entry_close, peak_close = {}, {}, {}
+insurance, pending_buys = set(), []
+last_rebalance = last_insurance = -10**9
 orders_sent = 0
 
 
-def trailing_return(symbol, bars):
+def ret(symbol, bars):
     hist = closes.get(symbol, [])
     if len(hist) <= bars or hist[-1 - bars] <= 0:
         return None
     return hist[-1] / hist[-1 - bars] - 1.0
 
 
-def realised_vol(symbol, bars):
-    hist = closes.get(symbol, [])
-    if len(hist) <= bars:
-        return None
-    window = hist[-1 - bars:]
-    rets = [
-        window[i + 1] / window[i] - 1.0
-        for i in range(len(window) - 1)
-        if window[i] > 0
-    ]
-    if len(rets) < 3:
-        return None
-    return statistics.pstdev(rets)
-
-
 def score(symbol):
-    long_r = trailing_return(symbol, LOOKBACK)
-    short_r = trailing_return(symbol, SHORT_LOOKBACK)
-    vol = realised_vol(symbol, LOOKBACK)
-    if long_r is None or short_r is None or vol is None:
+    long_r, short_r = ret(symbol, LONG), ret(symbol, SHORT)
+    hist = closes.get(symbol, [])
+    if long_r is None or short_r is None or len(hist) <= LONG:
         return -9.0
-    momentum = 0.5 * long_r + 0.5 * short_r
-    return momentum / max(vol, VOL_FLOOR) / math.sqrt(LOOKBACK)
+    window = hist[-1 - LONG:]
+    rets = [window[i + 1] / window[i] - 1.0
+            for i in range(len(window) - 1) if window[i] > 0]
+    if len(rets) < 3:
+        return -9.0
+    vol = max(statistics.pstdev(rets), VOL_FLOOR)
+    return (0.5 * long_r + 0.5 * short_r) / vol / math.sqrt(LONG)
 
 
-def ranked_symbols(symbols):
+def ranked(symbols):
     return sorted(symbols, key=lambda s: (-score(s), s))
 
 
 def entry_gate(symbols):
-    rets = [trailing_return(s, LOOKBACK) for s in symbols]
-    rets = [r for r in rets if r is not None]
+    rets = [r for s in symbols if (r := ret(s, LONG)) is not None]
     if not rets:
-        return BASE_GATE
+        return GATE
     median = statistics.median(rets)
-    if median > BREADTH_STRONG:
-        return 0.0
-    if median > BREADTH_MILD:
-        return BASE_GATE / 2
-    return BASE_GATE
+    return 0.0 if median > STRONG else GATE / 2 if median > MILD else GATE
 
 
-def impact_capped_spend(state, symbol, spend):
+def capped_spend(state, symbol, spend):
     impact = state.impact_bps(symbol, spend)
-    if impact is None or impact <= MAX_IMPACT_BPS:
+    if impact is None or impact <= MAX_IMPACT:
         return spend
     halved = spend // 2
     impact = state.impact_bps(symbol, halved)
-    if impact is not None and impact > MAX_IMPACT_BPS * 2:
-        return 0
-    return halved
+    return 0 if impact is not None and impact > MAX_IMPACT * 2 else halved
 
 
 def buy_orders(state, picks, weight):
-    orders = []
-    cash = state.cash
+    orders, cash = [], state.cash
     min_notional = int(state.hello["fees"]["min_notional_quote_units"])
     for symbol in picks:
         held = state.positions.get(symbol)
         held_value = state.value(symbol, held.qty) if held else 0
-        target = int(state.equity * weight)
-        spend = min(target - held_value, cash, state.weight_room(symbol))
+        spend = min(int(state.equity * weight) - held_value, cash,
+                    state.weight_room(symbol))
         if spend < min_notional:
             continue
-        spend = impact_capped_spend(state, symbol, spend)
-        if spend >= min_notional:
-            orders.append({
-                "side": "buy",
-                "symbol": symbol,
-                "notional_quote_units": spend,
-                "max_slippage_bps": MAX_SLIPPAGE_BPS,
-            })
-            cash -= spend
-            if held_value == 0:
-                entry_close[symbol] = state.close(symbol)
-                peak_close[symbol] = state.close(symbol)
+        spend = capped_spend(state, symbol, spend)
+        if spend < min_notional:
+            continue
+        orders.append({"side": "buy", "symbol": symbol,
+                       "notional_quote_units": spend,
+                       "max_slippage_bps": MAX_SLIP})
+        cash -= spend
+        # Improvement: only anchor stops on a real close; a missing
+        # close would otherwise poison entry/peak with None/0.
+        if held_value == 0 and state.close(symbol):
+            entry_close[symbol] = peak_close[symbol] = state.close(symbol)
     return orders
 
 
@@ -175,12 +125,8 @@ def sell_orders(state, symbols):
     for symbol in sorted(symbols):
         holding = state.positions.get(symbol)
         if holding and holding.qty > 0:
-            orders.append({
-                "side": "sell",
-                "symbol": symbol,
-                "qty": holding.qty,
-                "max_slippage_bps": MAX_SLIPPAGE_BPS,
-            })
+            orders.append({"side": "sell", "symbol": symbol,
+                           "qty": holding.qty, "max_slippage_bps": MAX_SLIP})
             entry_close.pop(symbol, None)
             peak_close.pop(symbol, None)
             insurance.discard(symbol)
@@ -193,40 +139,29 @@ def exit_candidates(state):
         if holding.qty <= 0:
             continue
         now = state.close(symbol)
-        if now:
-            peak = peak_close.get(symbol)
-            if peak is None or now > peak:
-                peak_close[symbol] = now
-                peak = now
-        else:
-            peak = peak_close.get(symbol)
-        entry = entry_close.get(symbol)
-        mom = trailing_return(symbol, SHORT_LOOKBACK)
-        if now and entry and now / entry - 1.0 < -STOP_LOSS:
+        if now and (peak_close.get(symbol) is None or now > peak_close[symbol]):
+            peak_close[symbol] = now
+        entry, peak, mom = entry_close.get(symbol), peak_close.get(symbol), ret(symbol, SHORT)
+        if now and entry and now / entry - 1.0 < -STOP:
             exiting.add(symbol)
-        elif now and peak and now / peak - 1.0 < -TRAILING_STOP:
+        elif now and peak and now / peak - 1.0 < -TRAIL:
             exiting.add(symbol)
-        elif mom is not None and mom < EXIT_MOMENTUM:
+        elif mom is not None and mom < EXIT_MOM:
             exiting.add(symbol)
     return exiting
 
 
 def choose_picks(state, symbols, gate, exiting):
-    ranked = ranked_symbols(symbols)
-    rank_of = {s: i for i, s in enumerate(ranked)}
-    picks = [
-        s for s in ranked[:TOP_N]
-        if (trailing_return(s, LOOKBACK) or -9) > gate
-        and s not in exiting
-    ]
+    order = ranked(symbols)
+    rank_of = {s: i for i, s in enumerate(order)}
+    picks = [s for s in order[:TOP_N]
+             if (ret(s, LONG) or -9) > gate and s not in exiting]
     for symbol, holding in state.positions.items():
-        if holding.qty <= 0 or symbol in picks or symbol in exiting:
-            continue
-        if symbol in insurance:
-            continue
-        if rank_of.get(symbol, 99) < KEEP_RANK and len(picks) < TOP_N:
-            if (trailing_return(symbol, LOOKBACK) or -9) > gate:
-                picks.append(symbol)
+        if (holding.qty > 0 and symbol not in picks and symbol not in exiting
+                and symbol not in insurance and len(picks) < TOP_N
+                and rank_of.get(symbol, 99) < KEEP_RANK
+                and (ret(symbol, LONG) or -9) > gate):
+            picks.append(symbol)
     return picks
 
 
@@ -237,65 +172,48 @@ def on_batch(state, batch):
     if state.warming_up:
         return []
     symbols = [s["symbol"] for s in state.hello["symbols"]]
-    rel = state.seq - state.warmup_bars
-    orders = []
+    rel, orders = state.seq - state.warmup_bars, []
 
-    if pending_buys:
+    if pending_buys:  # rotation buys land the bar after the sells
         picks, pending_buys = pending_buys, []
-        picks = [
-            s for s in picks
-            if (trailing_return(s, SHORT_LOOKBACK) or 0) >= EXIT_MOMENTUM
-        ]
+        # Improvement: de-duplicate (order-preserving) so a symbol can
+        # never be bought twice against the same target weight.
+        picks = [s for s in dict.fromkeys(picks)
+                 if (ret(s, SHORT) or 0) >= EXIT_MOM]
         orders += buy_orders(state, picks, WEIGHT)
         orders_sent += len(orders)
         return orders
 
     exiting = exit_candidates(state)
-    if rel >= INSURANCE_EXIT_BAR:
+    if rel >= INS_EXIT:
         exiting |= {s for s in insurance if s in state.positions}
     orders += sell_orders(state, exiting)
+    have_history = all(len(closes.get(s, [])) > LONG for s in symbols)
 
-    have_history = all(
-        len(closes.get(s, [])) > LOOKBACK for s in symbols
-    )
-    if have_history and rel - last_rebalance >= REBALANCE_EVERY:
+    if have_history and rel - last_rebalance >= EVERY:
         last_rebalance = rel
-        gate = entry_gate(symbols)
-        picks = choose_picks(state, symbols, gate, exiting)
-        stale = {
-            s for s, h in state.positions.items()
-            if h.qty > 0 and s not in picks and s not in exiting
-            and s not in insurance
-        }
+        picks = choose_picks(state, symbols, entry_gate(symbols), exiting)
+        stale = {s for s, h in state.positions.items()
+                 if h.qty > 0 and s not in picks and s not in exiting
+                 and s not in insurance}
         orders += sell_orders(state, stale)
-        if orders:
-            pending_buys = [
-                s for s in picks
-                if s not in state.positions
-                or state.value(s, state.positions[s].qty)
-                < int(state.equity * WEIGHT * 0.9)
-            ]
+        if orders:  # any sell this reply defers buys to next bar
+            pending_buys = [s for s in picks if s not in state.positions
+                            or state.value(s, state.positions[s].qty)
+                            < int(state.equity * WEIGHT * 0.9)]
         else:
             orders += buy_orders(state, picks, WEIGHT)
-    elif (
-        have_history
-        and rel >= INSURANCE_BAR
-        and orders_sent + len(orders) < 8
-        and rel - last_insurance >= REBALANCE_EVERY
-        and rel < INSURANCE_EXIT_BAR
-    ):
-        projected = (
-            orders_sent
-            + len(orders)
-            + len([s for s in insurance if s in state.positions])
-        )
+    elif (have_history and INS_BAR <= rel < INS_EXIT
+          and orders_sent + len(orders) < 8
+          and rel - last_insurance >= EVERY):
+        projected = (orders_sent + len(orders)
+                     + len([s for s in insurance if s in state.positions]))
         if projected >= 8:
             orders_sent += len(orders)
             return orders
         last_insurance = rel
-        ranked = ranked_symbols(symbols)
-        basket = [s for s in ranked if s not in state.positions][:TOP_N]
-        bought = buy_orders(state, basket, INSURANCE_WEIGHT)
+        basket = [s for s in ranked(symbols) if s not in state.positions][:TOP_N]
+        bought = buy_orders(state, basket, INS_WEIGHT)
         insurance.update(o["symbol"] for o in bought)
         orders += bought
 
